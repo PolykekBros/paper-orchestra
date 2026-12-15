@@ -13,8 +13,29 @@
 # limitations under the License.
 
 import datetime
+import logging
 import os
 import os.path as osp
+import time
+from contextlib import contextmanager
+
+
+@contextmanager
+def log_step(step_name: str):
+    logger = logging.getLogger("paper_orchestra.pipeline")
+    started_at = time.monotonic()
+    logger.info("START: %s", step_name)
+    try:
+        yield
+    except Exception:
+        logger.exception(
+            "FAILED: %s after %.1f seconds", step_name, time.monotonic() - started_at
+        )
+        raise
+    else:
+        logger.info(
+            "DONE: %s in %.1f seconds", step_name, time.monotonic() - started_at
+        )
 
 
 def create_log_folder(

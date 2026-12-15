@@ -12,14 +12,30 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-MY_ENV=paper_orchestra
-PAPER_ID="cvpr2025_0b62029e18" # Switch this to the paper id you want to write
+set -eu
 
-PYTHONUNBUFFERED=1 nohup conda run --no-capture-output -n $MY_ENV python paper_writing_cli.py \
---raw_materials_dir datasets/cvpr2025/papers/${PAPER_ID}/raw_materials \
+cd "$(dirname "$0")"
+
+MY_ENV="${CONDA_ENV:-paper_orchestra}"
+PAPER_ID="${PAPER_ID:-test2025}"
+MODEL="${MODEL:-qwen3.8-flash}"
+RUN_ID="$(date +%Y%m%d_%H%M%S)"
+OUTPUT_DIR="${OUTPUT_DIR:-./paper_output_${PAPER_ID}_${RUN_ID}}"
+LOG_FILE="${LOG_FILE:-./paper_writing_${PAPER_ID}_${RUN_ID}.log}"
+export OPENAI_TIMEOUT_SECONDS="${OPENAI_TIMEOUT_SECONDS:-600}"
+
+PYTHONUNBUFFERED=1 nohup conda run --no-capture-output -n "$MY_ENV" python paper_writing_cli.py \
+--raw_materials_dir "datasets/${PAPER_ID}" \
 --latex_template_dir templates/cvpr2025 \
---output_dir ./paper_output_${PAPER_ID} \
+--output_dir "$OUTPUT_DIR" \
 --use_plotting true \
-> ./paper_writing_${PAPER_ID}.log 2>&1 &
+--writer_model_name "$MODEL" \
+--reflection_model_name "$MODEL" \
+--plotting_model_name "$MODEL" \
+--debug \
+> "$LOG_FILE" 2>&1 &
 
+RUN_PID=$!
+printf 'Paper generation started (PID %s)\nOutput: %s\nLog: %s\n' \
+  "$RUN_PID" "$OUTPUT_DIR" "$LOG_FILE"
 

@@ -17,27 +17,42 @@ import os
 import re
 import datetime
 import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import time
 from typing import List, Optional, Dict
 from pydantic import BaseModel
-from google.genai import types  # type: ignore
 
 from methods.prompts.literature_review_agent import (
     literature_review_agent_writter_prompt,
 )
-from utils.gemini_utils import call_gemini_with_contents, parse_gemini_latex_results
-from utils.scholar_utils import s2_title_search
+from utils.llm_backend_utils import call_llm_with_text_prompt
+from utils.scholar_utils import s2_paper_search, s2_title_search
 
 
-class CandidatePaper(BaseModel):
-    title: str
-    year: int
-    reason: str
+PROJECT_TITLE_STOPWORDS = {
+    "and",
+    "evolutionary",
+    "first",
+    "for",
+    "from",
+    "in",
+    "into",
+    "kinetics",
+    "of",
+    "on",
+    "order",
+    "phase",
+    "processes",
+    "the",
+    "transition",
+    "under",
+}
 
 
-class DiscoveryResult(BaseModel):
-    section_name: str
-    candidates: List[CandidatePaper]
+def parse_latex_results(response: str) -> str:
+    if not response or not isinstance(response, str):
+        return ""
+    match = re.search(r"```latex\s*(.*?)\s*```", response.strip(), re.DOTALL)
+    return match.group(1) if match else response
 
 
 class PaperData(BaseModel):
@@ -54,11 +69,7 @@ class PaperData(BaseModel):
     volume: Optional[str] = None
     pages: Optional[str] = None
     publication_date: Optional[str] = None
-
-
-class WriterOutput(BaseModel):
-    sections_written: List[str]
-    latex_code: str
+    doi: Optional[str] = None
 
 
 class HybridLiteratureAgent:
@@ -69,7 +80,7 @@ class HybridLiteratureAgent:
         latex_template_path: str,
         conference_guidelines_path: str,
         output_dir: str,
-        model_name: str = "gemini-3.1-pro-preview",
+        model_name: str = "gpt-6.2-astra",
         max_workers: int = 5,
     ):
         self.output_dir = output_dir
@@ -84,10 +95,31 @@ class HybridLiteratureAgent:
             "conference_guidelines.md": conference_guidelines_path,
         }
         self.context_files = self._load_context_files()
-        self.google_search_tool = types.Tool(google_search=types.GoogleSearch())
+        self.domain_terms = self._extract_project_domain_terms(
+            self.context_files.get("idea.md", "")
+        )
 
         self.registry_lock = threading.Lock()
         self.print_lock = threading.Lock()
+
+    def _extract_project_domain_terms(self, idea_text: str) -> List[str]:
+        lines = idea_text.splitlines()
+        for index, line in enumerate(lines):
+            if line.strip().lower() == "# title idea":
+                title = next(
+                    (
+                        candidate.strip()
+                        for candidate in lines[index + 1 :]
+                        if candidate.strip()
+                    ),
+                    "",
+                )
+                return [
+                    term
+                    for term in dict.fromkeys(re.findall(r"[a-z0-9]+", title.lower()))
+                    if len(term) >= 4 and term not in PROJECT_TITLE_STOPWORDS
+                ][:10]
+        return []
 
     def _safe_print(self, message: str):
         """Thread-safe printing to prevent garbled output."""
@@ -121,13 +153,19 @@ class HybridLiteratureAgent:
             f"    -> Identified {len(search_tasks)} distinct search tasks."
         )
 
-        self._execute_tasks_in_parallel(
-            search_tasks, outline, unique_papers_registry, processed_tasks, cutoff_date
+        self._execute_search_tasks(
+            search_tasks, unique_papers_registry, processed_tasks, cutoff_date
         )
 
         self._safe_print(
             f"\n✨ Final Count: {len(unique_papers_registry)} unique enriched papers retrieved."
         )
+        if not unique_papers_registry:
+            raise RuntimeError(
+                "No literature could be verified through Semantic Scholar. "
+                "Check network access, SEMANTIC_SCHOLAR_API_KEY, and the outline's "
+                "search queries; refusing to write an uncited literature review."
+            )
 
         # --- PHASE 2: ASSET GENERATION ---
         final_papers_list = list(unique_papers_registry.values())
@@ -157,10 +195,10 @@ class HybridLiteratureAgent:
             f"✅ Done! Literature Review Outputs saved to {self.output_dir}/"
         )
 
-    def _execute_tasks_in_parallel(
-        self, tasks, outline, registry, processed_tasks_set, cutoff_date
+    def _execute_search_tasks(
+        self, tasks, registry, processed_tasks_set, cutoff_date
     ):
-        """Run a batch of search tasks concurrently."""
+        """Search each outline query against Semantic Scholar and enrich results."""
         active_tasks = []
         for task in tasks:
             task_id = f"{task['section']}:{task['focus']}"
@@ -172,41 +210,30 @@ class HybridLiteratureAgent:
         if not active_tasks:
             return
 
-        self._safe_print(f"   🔎 Phase 1a: Google Candidates Discovery (MaxPool=10)...")
-        all_candidates_with_tasks = []
-
-        with ThreadPoolExecutor(max_workers=10) as executor:  # Fast for Google Search!
-            future_to_task = {
-                executor.submit(
-                    self._process_search_task_google, task, outline, cutoff_date
-                ): task
-                for task in active_tasks
-            }
-            for future in as_completed(future_to_task):
-                task = future_to_task[future]
-                try:
-                    cands = future.result()
-                    if cands:
-                        for cand_item in cands:
-                            all_candidates_with_tasks.append(
-                                {"cand": cand_item, "task": task}
-                            )
-                except Exception as exc:
-                    self._safe_print(
-                        f"      ❌ Google Search failed for '{task['focus'][:20]}...': {exc}"
-                    )
-
         self._safe_print(
-            f"   📊 Phase 1b: Semantic Scholar Enrichment (Rate-limited, sequential)..."
+            "   🔎 Searching scholarly indexes for grounded results..."
         )
-        import time
-
-        for item in all_candidates_with_tasks:
-            # wait 1s per query to avoid SS rate limits!
-            time.sleep(1.0)
-            self._enrich_and_register_paper(
-                item["cand"], item["task"], registry, cutoff_date
+        for index, task in enumerate(active_tasks):
+            if index:
+                time.sleep(1.0)
+            search_kind = (
+                "Targeted Search"
+                if task.get("search_type") == "targeted"
+                else "Exploration"
             )
+            self._safe_print(
+                f"      {search_kind} [{task['section']}]: '{task['focus']}'"
+            )
+            try:
+                candidates = self._discover_candidates(task, cutoff_date)
+                for candidate in candidates:
+                    self._enrich_and_register_paper(
+                        candidate, task, registry, cutoff_date
+                    )
+            except Exception as exc:
+                self._safe_print(
+                    f"      ❌ Literature search failed for '{task['focus']}': {exc}"
+                )
 
     def _collect_search_tasks(self, outline: Dict) -> List[Dict]:
         tasks = []
@@ -302,27 +329,6 @@ class HybridLiteratureAgent:
 
         return outline
 
-    def _process_search_task_google(self, task, outline, cutoff_date) -> list:
-        if task.get("search_type") == "targeted":
-            self._safe_print(
-                f"   🎯 Targeted Search [{task['section']}]: '{task['focus']}'"
-            )
-        else:
-            self._safe_print(
-                f"   🔎 Exploration [{task['section']}]: '{task['focus']}'"
-            )
-
-        retry_count = 0
-        while retry_count < 3:
-            try:
-                candidates = self._discover_candidates(task, outline, cutoff_date)
-                if candidates:
-                    return candidates
-                retry_count += 1
-            except Exception as e:
-                retry_count += 1
-        return []
-
     def _enrich_and_register_paper(self, cand, task, registry, cutoff_date):
         cand_title = getattr(cand, "title", None) or cand.get("title")
         cand_year = getattr(cand, "year", None) or cand.get("year")
@@ -335,17 +341,28 @@ class HybridLiteratureAgent:
                 return
 
         try:
-            s2_data = s2_title_search(cand_title, cand_year, cutoff_date)
+            s2_data = cand.get("_s2_data") or s2_title_search(
+                cand_title, cand_year, cutoff_date
+            )
 
             if s2_data:
                 if not self._is_paper_allowed(s2_data, cutoff_date):
                     return
 
                 if not s2_data.get("abstract", ""):
+                    self._safe_print(
+                        f"      -> Skipping paper without abstract: {s2_data.get('title', cand_title)}"
+                    )
                     return
 
-                authors_list = [a["name"] for a in s2_data.get("authors", [])]
-                j_info = s2_data.get("journal") or {}
+                authors_raw = s2_data.get("authors") or []
+                authors_list = [
+                    author["name"]
+                    for author in authors_raw
+                    if isinstance(author, dict) and author.get("name")
+                ]
+                journal_info = s2_data.get("journal") or {}
+                j_info = journal_info if isinstance(journal_info, dict) else {}
 
                 abstract_text = s2_data.get("abstract") or ""
                 if len(abstract_text) > 1500:
@@ -353,7 +370,7 @@ class HybridLiteratureAgent:
 
                 full_obj = PaperData(
                     citation_key=self._generate_key(
-                        s2_data.get("authors", []),
+                        authors_raw,
                         s2_data.get("year"),
                         s2_data["title"],
                     ),
@@ -369,6 +386,8 @@ class HybridLiteratureAgent:
                     volume=j_info.get("volume"),
                     pages=j_info.get("pages"),
                     publication_date=s2_data.get("publicationDate"),
+                    doi=s2_data.get("doi")
+                    or (s2_data.get("externalIds") or {}).get("DOI"),
                 )
 
                 final_norm_title = self._normalize_title(full_obj.title)
@@ -380,7 +399,9 @@ class HybridLiteratureAgent:
                             f"      -> 📚 Added enriched paper: {full_obj.title}"
                         )
         except Exception as e:
-            pass
+            self._safe_print(
+                f"      ❌ Could not process literature result '{cand_title}': {e}"
+            )
 
     def _is_paper_allowed(self, s2_data: Dict, cutoff_date_str: str) -> bool:
         if not cutoff_date_str:
@@ -423,56 +444,23 @@ class HybridLiteratureAgent:
 
         return True
 
-    def _discover_candidates(self, task, outline, cutoff_date) -> List[CandidatePaper]:
-        intro_plan = outline.get("intro_related_work_plan", {}).get(
-            "introduction_strategy", {}
+    def _discover_candidates(self, task, cutoff_date) -> List[Dict]:
+        limit = 3 if task.get("search_type") == "targeted" else 5
+        papers = s2_paper_search(
+            query=task["focus"],
+            cutoff_date=cutoff_date,
+            limit=limit,
+            domain_terms=self.domain_terms,
         )
-        core_problem = intro_plan.get("problem_gap_hypothesis", "N/A")
-
-        if task.get("search_type") == "targeted":
-            prompt = f"""
-            Identify the SPECIFIC academic paper described by this hint: "{task['focus']}".
-            
-            CONTEXT: {task['context']}
-            CUTOFF DATE: Published BEFORE {cutoff_date}
-            
-            INSTRUCTIONS:
-            1. Use Google Search to find the EXACT title and year of this paper.
-            2. If the hint refers to a dataset, model architecture, or baseline (e.g., "research paper introducing..."), you MUST find the primary, original paper that introduced it.
-            3. Return EXACTLY 1 candidate paper that matches best.
-
-            YOU MUST return the results in json format (```json content```) following this schema:
-            {DiscoveryResult.model_json_schema()}
-            """
-        else:
-            prompt = f"""
-            Find 10-15 highly relevant, influential academic papers matching the search task. Do not force results; only return strictly relevant papers.
-            
-            SEARCH TASK: {task['focus']}
-            CONTEXT FOR TASK: {task['context']}
-            BROADER PROJECT PROBLEM: {core_problem}
-            CUTOFF DATE: Published BEFORE {cutoff_date}
-            
-            INSTRUCTIONS:
-            1. Use Google Search to find REAL papers (ArXiv, CVPR, NeurIPS, ICML, ICLR, etc.).
-            2. Only return papers published in top-tier conferences or journals, or highly-cited works, or the exact state-of-the-art relevant to the task.
-
-            YOU MUST return the results in json format (```json content```) following this schema:
-            {DiscoveryResult.model_json_schema()}
-            """
-
-        response_dict = call_gemini_with_contents(
-            model_name="gemini-3-flash-preview",
-            contents=[prompt],
-            generation_configs={
-                "tools": [self.google_search_tool],
-                "temperature": 0.1 if task.get("search_type") == "targeted" else 0.4,
-            },
-        )
-
-        if response_dict["parsed_response"]:
-            return response_dict["parsed_response"].get("candidates", [])
-        return []
+        return [
+            {
+                "title": paper["title"],
+                "year": paper.get("year"),
+                "reason": task.get("context", ""),
+                "_s2_data": paper,
+            }
+            for paper in papers
+        ]
 
     def _synthesize_content(self, outline, papers: List[PaperData], cutoff_date: str):
         paper_keys = [p.citation_key for p in papers]
@@ -495,22 +483,27 @@ class HybridLiteratureAgent:
             cutoff_date=cutoff_date,
         )
 
-        user_prompt = "Generate the LaTeX for Introduction and Related Work sections."
-        response_dict = call_gemini_with_contents(
+        user_prompt = (
+            "Generate the LaTeX for Introduction and Related Work sections.\n\n"
+            + json.dumps(context_payload)
+        )
+        response_dict = call_llm_with_text_prompt(
+            prompt=user_prompt,
             model_name=self.model_name,
-            contents=[user_prompt, json.dumps(context_payload)],
             generation_configs={"system_instruction": writer_system_prompt},
-            result_parsing_func=parse_gemini_latex_results,
+            result_parsing_func=parse_latex_results,
         )
         return response_dict["parsed_response"]
 
     def _generate_key(self, authors_raw, year, title):
         if not authors_raw:
             first_author = "Unknown"
-        elif isinstance(authors_raw[0], dict):
-            first_author = authors_raw[0]["name"].split()[-1]
         else:
-            first_author = str(authors_raw[0]).split()[-1]
+            first_author_data = authors_raw[0]
+            if isinstance(first_author_data, dict):
+                first_author_data = first_author_data.get("name") or "Unknown"
+            author_parts = str(first_author_data).split()
+            first_author = author_parts[-1] if author_parts else "Unknown"
 
         clean_author = re.sub(r"[^a-zA-Z]", "", first_author).capitalize()
         year_str = str(year) if year else "2024"
@@ -563,6 +556,9 @@ class HybridLiteratureAgent:
                 entry += f",\n  volume={{{p.volume}}}"
             if p.pages:
                 entry += f",\n  pages={{{p.pages}}}"
+            if p.doi:
+                doi = re.sub(r"^https?://doi\.org/", "", p.doi)
+                entry += f",\n  doi={{{doi}}}"
             entry += "\n}"
             entries.append(entry)
         return "\n\n".join(entries)

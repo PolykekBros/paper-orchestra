@@ -17,9 +17,12 @@ import re
 import json
 import time
 import os
-import sys
+import random
+
+# import sys
 import threading
-import cv2  # type: ignore
+
+# import cv2  # type: ignore
 import base64
 
 from openai import OpenAI  # type: ignore
@@ -37,8 +40,8 @@ _openai_client_lock = threading.Lock()
 def get_openai_client() -> OpenAI:
     """Returns a shared OpenAI client, creating it on first use.
 
-    The client is created lazily so that OPENAI_API_KEY is only required when
-    an OpenAI model is actually called (e.g. Gemini-only setups don't need it).
+    The client is created lazily so the OpenAI-compatible API key is only
+    required when an OpenAI-compatible model is called.
     """
     global _openai_client
     if _openai_client is None:
@@ -47,7 +50,16 @@ def get_openai_client() -> OpenAI:
                 openai_api_key = os.environ.get("OPENAI_API_KEY")
                 if not openai_api_key:
                     raise ValueError("OPENAI_API_KEY must be set to use OpenAI models.")
-                _openai_client = OpenAI(api_key=openai_api_key)
+                base_url = (
+                    os.environ.get("OPENAI_BASE_URL") or "https://aidostup.site/v1"
+                )
+                timeout = float(os.environ.get("OPENAI_TIMEOUT_SECONDS", "600"))
+                _openai_client = OpenAI(
+                    api_key=openai_api_key,
+                    base_url=base_url,
+                    timeout=timeout,
+                    max_retries=0,
+                )
     return _openai_client
 
 
@@ -55,58 +67,33 @@ def parse_openai_json_results(response: str):
     if not response or not isinstance(response, str):
         return None
 
-    json_pattern = r"```json(.*?)```"
-    matches = re.findall(json_pattern, response, re.DOTALL)
+    decoder = json.JSONDecoder(strict=False)
+    candidates = []
 
-    if not matches:
-        json_pattern = r"(\{.*\}|\[.*\])"
-        matches = re.findall(json_pattern, response, re.DOTALL)
+    fenced_matches = re.findall(r"```(?:json)?\s*(.*?)\s*```", response, re.DOTALL)
+    candidates.extend(fenced_matches)
+    candidates.append(response)
 
-    for json_string in matches:
-        json_string = json_string.strip()
-        try:
-            parsed_json = json.loads(json_string)
-            return parsed_json
-        except json.JSONDecodeError:
+    for candidate in candidates:
+        candidate = candidate.strip()
+        if not candidate:
+            continue
+
+        start_positions = [
+            position
+            for position in (candidate.find("{"), candidate.find("["))
+            if position != -1
+        ]
+        if not start_positions:
+            continue
+
+        for start_idx in sorted(set(start_positions)):
             try:
-                json_string_clean = re.sub(r"[\x00-\x1F\x7F]", "", json_string)
-                json_string_clean = re.sub(r",\s*([\]}])", r"\1", json_string_clean)
-                json_string_clean = re.sub(
-                    r'\\(?![\\"/bfnrtu])', r"\\\\", json_string_clean
-                )
-
-                parsed_json = json.loads(json_string_clean)
-                return parsed_json
+                parsed_json, end_idx = decoder.raw_decode(candidate, start_idx)
+                if isinstance(parsed_json, (dict, list)):
+                    return parsed_json
             except json.JSONDecodeError:
                 continue
-
-    try:
-        start_idx = response.find("{")
-        end_idx = response.rfind("}")
-        if start_idx != -1 and end_idx != -1 and end_idx > start_idx:
-            json_string = response[start_idx : end_idx + 1]
-            json_string_clean = re.sub(r"[\x00-\x1F\x7F]", "", json_string)
-            json_string_clean = re.sub(r",\s*([\]}])", r"\1", json_string_clean)
-            json_string_clean = re.sub(
-                r'\\(?![\\"/bfnrtu])', r"\\\\", json_string_clean
-            )
-            return json.loads(json_string_clean)
-    except Exception:
-        pass
-
-    try:
-        start_idx = response.find("[")
-        end_idx = response.rfind("]")
-        if start_idx != -1 and end_idx != -1 and end_idx > start_idx:
-            json_string = response[start_idx : end_idx + 1]
-            json_string_clean = re.sub(r"[\x00-\x1F\x7F]", "", json_string)
-            json_string_clean = re.sub(r",\s*([\]}])", r"\1", json_string_clean)
-            json_string_clean = re.sub(
-                r'\\(?![\\"/bfnrtu])', r"\\\\", json_string_clean
-            )
-            return json.loads(json_string_clean)
-    except Exception:
-        pass
 
     return None  # No valid JSON found
 
@@ -114,7 +101,7 @@ def parse_openai_json_results(response: str):
 def call_openai_models_with_content(
     content: list[Any],
     model_name: str,
-    max_retries: int = 5,
+    max_retries: int = 3,
     base_interval_sec: int = 5,
     result_parsing_func: callable = parse_openai_json_results,
     generation_configs: dict = {},
@@ -124,6 +111,14 @@ def call_openai_models_with_content(
     raw_response = None
     parsed_response = None
     openai_client = get_openai_client()
+    request_configs = dict(generation_configs or {})
+    if (
+        "max_tokens" not in request_configs
+        and "max_completion_tokens" not in request_configs
+    ):
+        request_configs["max_tokens"] = int(
+            os.environ.get("OPENAI_MAX_TOKENS", "32768")
+        )
 
     for attempt in range(max_retries):
         try:
@@ -137,15 +132,15 @@ def call_openai_models_with_content(
             response = openai_client.chat.completions.create(
                 model=model_name,
                 messages=messages,
-                **generation_configs,
+                **request_configs,
             )
             raw_response = response.choices[0].message.content
             parsed_response = result_parsing_func(raw_response)
 
             if check_parsed_response_not_none:
-                assert (
-                    parsed_response is not None
-                ), f"Parsed response is None, Here is the raw response:\n{raw_response}"
+                assert parsed_response is not None, (
+                    f"Parsed response is None, Here is the raw response:\n{raw_response}"
+                )
 
             return {
                 "raw_response": raw_response,
@@ -153,18 +148,40 @@ def call_openai_models_with_content(
             }
 
         except Exception as e:
+            err_str = str(e).lower()
+            status_code = getattr(e, "status_code", None)
+            is_rate_limit = (
+                status_code == 429
+                or "429" in err_str
+                or "слишком много запросов" in err_str
+                or "rate limit" in err_str
+            )
+
             print(
                 f"Warning: OpenAI API call (model={model_name}) failed on attempt {attempt + 1} of {max_retries}. Error: {e}",
             )
+
+            if (
+                isinstance(status_code, int)
+                and 400 <= status_code < 500
+                and status_code not in {408, 409, 429}
+            ):
+                print(
+                    f"Error: Not retrying non-retryable API response "
+                    f"(HTTP {status_code})."
+                )
+                raise
 
             if attempt + 1 == max_retries:
                 print(f"Error: All {max_retries} retry attempts failed.")
                 raise e
 
-            delay = base_interval_sec * (2 ** (attempt - 1)) if attempt > 0 else 0
-            print(f"Retrying in {delay} seconds...")
-            if delay > 0:
-                time.sleep(delay)
+            backoff_base = (
+                max(base_interval_sec, 8) if is_rate_limit else base_interval_sec
+            )
+            delay = backoff_base * (2**attempt) + random.uniform(0.5, 2.5)
+            print(f"Retrying in {delay:.1f} seconds...")
+            time.sleep(delay)
 
     print("Error: Exited retry loop unexpectedly.")
     return {
@@ -179,7 +196,7 @@ def call_openai_models_with_text_prompt(
     result_parsing_func: callable = parse_openai_json_results,
     generation_configs: dict = {},
     check_parsed_response_not_none: bool = True,
-    max_retries: int = 5,
+    max_retries: int = 3,
     base_interval_sec: int = 5,
     system_prompt: str = None,
 ):

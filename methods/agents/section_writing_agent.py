@@ -30,14 +30,28 @@ Output:
 """
 
 import json
+import re
 from typing import List, Dict
 
 from methods.prompts.section_writing_agent import section_writing_agent_prompt
-from utils.gemini_utils import parse_gemini_latex_results
-from utils.llm_backend_utils import call_llm_with_images
+from utils.llm_backend_utils import call_llm_with_text_prompt
 
-import json
-from typing import List, Dict
+SECTION_PLACEHOLDERS = {
+    "abstract": ("%%%%%%%%% ABSTRACT %%%%%%%%%", "Abstract here."),
+    "methodology": ("%%%%%%%%% METHOD %%%%%%%%%", "Methodology here."),
+    "experiments": (
+        "%%%%%%%%% EXPERIMENTS %%%%%%%%%",
+        "Experimental setup, results, and analysis here.",
+    ),
+    "conclusion": ("%%%%%%%%% CONCLUSION %%%%%%%%%", "Conclusion here."),
+}
+
+
+def parse_latex_results(response: str) -> str:
+    if not response or not isinstance(response, str):
+        return ""
+    match = re.search(r"```latex\s*(.*?)\s*```", response.strip(), re.DOTALL)
+    return match.group(1) if match else response
 
 
 class SectionWritingAgent:
@@ -50,9 +64,8 @@ class SectionWritingAgent:
         citation_map_path: str,
         figures_info_path: str,
         guidelines_path: str,
-        model_name: str = "gemini-3.1-pro-preview",
+        model_name: str = "gpt-6.2-astra",
     ):
-
         self.model_name = model_name
         self.system_prompt = section_writing_agent_prompt
 
@@ -117,7 +130,9 @@ class SectionWritingAgent:
             if len(authors_list) > 3:
                 authors += " et al."
             year = data.get("year", "N/A")
-            abstract = data.get("abstract", "No abstract available.")
+            abstract = data.get("abstract") or "No abstract available."
+            if len(abstract) > 600:
+                abstract = abstract[:600].rsplit(" ", 1)[0].rstrip(" .") + "..."
 
             context += f"--- Key: {key} ---\n"
             context += f"Title: {title}\n"
@@ -125,94 +140,217 @@ class SectionWritingAgent:
             context += f"Abstract: {abstract}\n\n"
         return context
 
+    def _generate_section_body(
+        self,
+        plan: Dict,
+        paper_title: str,
+        idea_content: str,
+        log_content: str,
+        citation_library_content: str,
+        figures_content: str,
+        section_key: str,
+    ) -> str:
+        context = [
+            f"Paper title: {paper_title}",
+            f"Section plan:\n{json.dumps(plan, ensure_ascii=False, indent=2)}",
+        ]
+        if section_key in {"abstract", "methodology", "conclusion"}:
+            context.append(f"Research idea and method:\n{idea_content}")
+        if section_key in {"abstract", "methodology", "experiments", "conclusion", "appendix"}:
+            context.append(f"Experimental record:\n{log_content}")
+        if section_key in {"experiments", "abstract", "conclusion"}:
+            context.append(f"Figure filenames and captions:\n{figures_content}")
+        if section_key in {"methodology", "experiments"}:
+            context.append(f"Verified citation library:\n{citation_library_content}")
+
+        prompt = f"""
+Write only the LaTeX body for this one section. Do not return a document preamble,
+section heading, explanation, or Markdown fence. Follow the word budget and
+content requirements in the section plan. Use only facts supported by the
+provided materials, preserve units and numerical values exactly, and use
+citations only with keys from the verified citation library. For figures, use
+the exact supplied filenames and captions; do not infer visual details beyond
+the captions and experimental record.
+
+{chr(10).join(context)}
+"""
+        response = call_llm_with_text_prompt(
+            prompt=prompt,
+            model_name=self.model_name,
+            generation_configs={
+                "system_instruction": self.system_prompt,
+                "temperature": 0.3,
+            },
+            result_parsing_func=parse_latex_results,
+            check_parsed_response_not_none=True,
+        )
+        body = response["parsed_response"].strip()
+        if not body:
+            raise RuntimeError(
+                f"Model returned an empty body for section {plan.get('section_title')!r}."
+            )
+        return body
+
+    @staticmethod
+    def _replace_marked_region(
+        document: str,
+        marker: str,
+        replacement: str,
+        expected_placeholder: str = None,
+    ):
+        pattern = re.compile(
+            rf"(?P<opening>{re.escape(marker)}[ \t]*\r?\n)"
+            rf"(?P<body>.*?)(?P<closing>\r?\n{re.escape(marker)})",
+            re.DOTALL,
+        )
+        for match in pattern.finditer(document):
+            if (
+                expected_placeholder is None
+                or expected_placeholder in match.group("body")
+            ):
+                return (
+                    document[: match.start()]
+                    + match.group("opening")
+                    + replacement.strip()
+                    + match.group("closing")
+                    + document[match.end() :],
+                    True,
+                )
+        return document, False
+
+    @staticmethod
+    def _normalized_section_title(title: str) -> str:
+        title = re.sub(r"^\d+(?:\.\d+)*\.\s*", "", title.strip())
+        return title.lower()
+
     def run(self, output_path: str) -> str:
         print(f" > Agent {self.__class__.__name__} starting...")
 
-        try:
-            outline_content = self._read_file(self.outline_path)
-            template_content = self._read_file(self.template_path)
-            idea_content = self._read_file(self.idea_path)
-            log_content = self._read_file(self.experimental_log_path)
-            guidelines_content = self._read_file(self.guidelines_path)
+        outline = self._read_json(self.outline_path)
+        outline_content = json.dumps(outline, ensure_ascii=False, indent=2)
+        template_content = self._read_file(self.template_path)
+        idea_content = self._read_file(self.idea_path)
+        log_content = self._read_file(self.experimental_log_path)
+        guidelines_content = self._read_file(self.guidelines_path)
+        citation_map = self._read_json(self.citation_map_path)
+        citation_library_content = self._format_citation_library(citation_map)
+        figures_info = self._read_json(self.figures_info_path)
+        figures_content = self._format_figures_context(figures_info)
+        section_plans = outline.get("section_plan", [])
+        plans_by_title = {
+            self._normalized_section_title(plan.get("section_title", "")): plan
+            for plan in section_plans
+            if plan.get("section_title")
+        }
 
-            citation_map = self._read_json(self.citation_map_path)
-            citation_library_content = self._format_citation_library(citation_map)
+        abstract_plan = plans_by_title.get("abstract")
+        if abstract_plan and abstract_plan.get("proposed_title"):
+            title_pattern = re.compile(r"(?m)^\\title\{[^}\r\n]*\}")
+            template_content = title_pattern.sub(
+                lambda _: f"\\title{{{abstract_plan['proposed_title']}}}",
+                template_content,
+                count=1,
+            )
 
-            figures_info = self._read_json(self.figures_info_path)
-            figures_content = self._format_figures_context(figures_info)
+        section_count = 0
+        for section_key, (marker, placeholder) in SECTION_PLACEHOLDERS.items():
+            if placeholder not in template_content:
+                continue
+            plan = plans_by_title.get(section_key)
+            if plan is None:
+                raise ValueError(
+                    f"Template contains a {section_key} placeholder but the outline has no matching section plan."
+                )
+            print(f" > Drafting {plan['section_title']} with {self.model_name}...")
+            body = self._generate_section_body(
+                plan=plan,
+                paper_title=(abstract_plan or {}).get("proposed_title", ""),
+                idea_content=idea_content,
+                log_content=log_content,
+                citation_library_content=citation_library_content,
+                figures_content=figures_content,
+                section_key=section_key,
+            )
+            template_content, replaced = self._replace_marked_region(
+                template_content, marker, body, placeholder
+            )
+            if not replaced:
+                raise ValueError(
+                    f"Could not locate the marked placeholder for {section_key}."
+                )
+            section_count += 1
 
-            import os
+        appendix_plan = next(
+            (
+                plan
+                for plan in section_plans
+                if plan.get("section_title", "").lower().startswith("appendix")
+            ),
+            None,
+        )
+        appendix_marker = "%%%%%%%%% Appendix %%%%%%%%%"
+        if appendix_plan and appendix_marker in template_content:
+            appendix_name = appendix_plan["section_title"].split(". ", 1)[-1]
+            appendix_body = self._generate_section_body(
+                plan=appendix_plan,
+                paper_title=(abstract_plan or {}).get("proposed_title", ""),
+                idea_content=idea_content,
+                log_content=log_content,
+                citation_library_content=citation_library_content,
+                figures_content=figures_content,
+                section_key="appendix",
+            )
+            appendix = (
+                "\\appendix\n"
+                f"\\section{{{appendix_name}}}\n"
+                f"{appendix_body}"
+            )
+            template_content, replaced = self._replace_marked_region(
+                template_content,
+                appendix_marker,
+                appendix,
+                "If you want to add appendix",
+            )
+            if replaced:
+                section_count += 1
 
-            figures_dir = os.path.dirname(self.figures_info_path)
-            image_paths = []
-            if figures_info:
-                for fig in figures_info:
-                    name = fig.get("name", "")
-                    if name:
-                        if (
-                            not name.endswith(".png")
-                            and not name.endswith(".jpg")
-                            and not name.endswith(".pdf")
-                        ):
-                            name += ".png"
-                        img_path = os.path.join(figures_dir, name)
-                        if os.path.exists(img_path) and not name.endswith(
-                            ".pdf"
-                        ):  # We can only pass raster images, not PDFs, to Vertex Vision
-                            image_paths.append(img_path)
+        if section_count == 0:
+            user_prompt = f"""
+Complete the missing sections in the LaTeX template while preserving all
+existing content, using the supplied outline, research idea, experimental
+record, verified citations, figures, and conference guidelines.
 
-        except Exception as e:
-            return f"Error reading input files: {str(e)}"
-
-        user_prompt = f"""
-Here are the input materials for the paper.
-
---- INPUT: outline.json (Structure & Citation Candidates) ---
+--- OUTLINE ---
 {outline_content}
-
---- INPUT: citation_map.json (Reference Library) ---
+--- REFERENCES ---
 {citation_library_content}
-
---- INPUT: idea.md (Technical Method Details) ---
+--- IDEA ---
 {idea_content}
-
---- INPUT: experimental_log.md (Raw Data for Tables) ---
+--- EXPERIMENTAL RECORD ---
 {log_content}
-
---- INPUT: figures_list (Available Figure Files) ---
+--- FIGURE FILENAMES AND CAPTIONS ---
 {figures_content}
-
---- INPUT: conference_guidelines.md ---
+--- GUIDELINES ---
 {guidelines_content}
-
---- INPUT: template.tex (DO NOT CHANGE EXISTING TEXT. FILL MISSING SECTIONS.) ---
+--- TEMPLATE ---
 {template_content}
 
-**INSTRUCTION**: 
-1. Identify missing sections in `template.tex`.
-2. Generate LaTeX content for those sections based on `outline.json`.
-3. Construct tables using data from `experimental_log.md`.
-4. Insert figures using the filenames from the 'figures_list' input.
-5. Use citations from the Reference Library.
-6. Return the **full** compilable LaTeX file.
+Return the full compilable LaTeX document and nothing else.
 """
-
-        print(" > Generating paper content with Multimodal Images...")
-        response_dict = call_llm_with_images(
-            prompt=user_prompt,
-            images=image_paths,
-            generation_configs={
-                "system_instruction": self.system_prompt,
-                "temperature": 0.7,
-            },
-            model_name=self.model_name,
-            result_parsing_func=parse_gemini_latex_results,
-            check_parsed_response_not_none=True,
-        )
-        cleaned_latex = response_dict["parsed_response"]
+            response = call_llm_with_text_prompt(
+                prompt=user_prompt,
+                model_name=self.model_name,
+                generation_configs={
+                    "system_instruction": self.system_prompt,
+                    "temperature": 0.3,
+                },
+                result_parsing_func=parse_latex_results,
+                check_parsed_response_not_none=True,
+            )
+            template_content = response["parsed_response"]
 
         with open(output_path, "w", encoding="utf-8") as f:
-            f.write(cleaned_latex)
+            f.write(template_content)
 
         print(f" > Paper saved to {output_path}")
-        return cleaned_latex
+        return template_content

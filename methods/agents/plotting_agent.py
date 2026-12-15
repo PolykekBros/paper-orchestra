@@ -15,6 +15,7 @@
 import os
 import json
 import base64
+import re
 import concurrent.futures
 
 from utils.common_utils import load_md_file
@@ -31,8 +32,8 @@ from utils.paper_banana_utils import (
 def process_single_figure(
     fig_plan,
     raw_materials_dir,
-    model_name="gemini-3.1-pro-preview",
-    image_model_name="gemini-3-pro-image-preview",
+    model_name="gpt-6.2-astra",
+    image_model_name="gpt-6.2-astra",
     max_critic_rounds=3,
 ):
     print(f"Processing figure: {fig_plan.get('figure_id', 'Unknown')}")
@@ -113,6 +114,10 @@ def process_single_figure(
         image_model_name=image_model_name,
         aspect_ratio=aspect_ratio,
     )
+    if not base64_img:
+        raise RuntimeError(
+            f"Figure {fig_plan.get('figure_id', 'Unknown')} could not be rendered."
+        )
 
     current_description = styled_figure_desc
     current_img = base64_img
@@ -204,8 +209,8 @@ def process_single_figure(
 class PlottingAgent:
     def __init__(
         self,
-        model_name: str = "gemini-3.1-pro-preview",
-        image_model_name: str = "gemini-3-pro-image-preview",
+        model_name: str = "gpt-6.2-astra",
+        image_model_name: str = "gpt-6.2-astra",
         max_critic_rounds: int = 3,
     ):
         self.model_name = model_name
@@ -224,7 +229,8 @@ class PlottingAgent:
         plotting_plan = outline_data.get("plotting_plan", [])
 
         results = []
-        with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
+        failures = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
             futures = {
                 executor.submit(
                     process_single_figure,
@@ -246,6 +252,18 @@ class PlottingAgent:
 
                     print(f"[ERROR] Failed processing {plan.get('figure_id')}: {e}")
                     traceback.print_exc()
+                    failures.append(plan.get("figure_id", "Unknown"))
+
+        if plotting_plan and not results:
+            raise RuntimeError(
+                "No planned figures were generated successfully. "
+                f"Failed figure IDs: {', '.join(failures)}"
+            )
+        if failures:
+            print(
+                f"[WARNING] {len(failures)} of {len(plotting_plan)} planned figures "
+                f"failed: {', '.join(failures)}"
+            )
 
         if output_filepath:
             output_dir = os.path.dirname(output_filepath)
@@ -255,7 +273,15 @@ class PlottingAgent:
 
             for res in results:
                 if res.get("base64_img"):
-                    fig_id_clean = res["figure_id"].replace(" ", "_").lower()
+                    fig_id_clean = (
+                        re.sub(
+                            r"[^a-zA-Z0-9_-]+",
+                            "_",
+                            str(res.get("figure_id") or "figure"),
+                        )
+                        .strip("_")
+                        .lower()
+                    )
                     img_path = os.path.join(figures_dir, f"{fig_id_clean}.jpg")
                     try:
                         with open(img_path, "wb") as fh:
@@ -263,7 +289,9 @@ class PlottingAgent:
                         print(f"Saved {img_path}")
                         res["image_path"] = f"figures/{fig_id_clean}.jpg"
                     except Exception as e:
-                        print(f"Failed to save image {fig_id_clean}: {e}")
+                        raise RuntimeError(
+                            f"Failed to save generated figure {fig_id_clean}: {e}"
+                        ) from e
 
                 if "base64_img" in res:
                     del res["base64_img"]

@@ -13,9 +13,10 @@
 # limitations under the License.
 
 import argparse
-import sys
+import logging
 import os
 import shutil
+import sys
 from datetime import datetime
 
 
@@ -51,12 +52,12 @@ def main():
     )
     parser.add_argument(
         "--writer_model_name",
-        default="gemini-3.1-pro-preview",
+        default="gpt-6.2-astra",
         help="LLM for writer and literature agents.",
     )
     parser.add_argument(
         "--reflection_model_name",
-        default="gemini-3.1-pro-preview",
+        default="gpt-6.2-astra",
         help="LLM for reflection agents.",
     )
     parser.add_argument(
@@ -67,18 +68,18 @@ def main():
     parser.add_argument(
         "--use_plotting",
         type=lambda x: (str(x).lower() in ["true", "1", "yes"]),
-        default=False,
-        help="Enable plotting agent workflow to generate figures from code.",
+        default=True,
+        help="Enable the plotting agent workflow to generate figures from code (Default: True).",
     )
     parser.add_argument(
         "--plotting_model_name",
-        default="gemini-3.1-pro-preview",
+        default="gpt-6.2-astra",
         help="LLM for the plotting agent.",
     )
     parser.add_argument(
         "--image_model_name",
-        default="gemini-3-pro-image-preview",
-        help="Vision model if required by plotting agent.",
+        default="gpt-6.2-astra",
+        help="Kept for compatibility; figures are rendered locally from model-generated matplotlib code.",
     )
     parser.add_argument(
         "--plotting_max_critic_rounds",
@@ -86,17 +87,48 @@ def main():
         default=3,
         help="Maximum rounds of self-correction in the plotting agent.",
     )
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help="Enable verbose, timestamped pipeline logging.",
+    )
 
     args = parser.parse_args()
+    logging.basicConfig(
+        level=logging.DEBUG if args.debug else logging.INFO,
+        format="%(asctime)s %(levelname)s [%(threadName)s] %(name)s: %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+        stream=sys.stdout,
+        force=True,
+    )
+    logger = logging.getLogger("paper_orchestra.cli")
 
     if args.research_cutoff is None:
         args.research_cutoff = datetime.now().strftime("%Y-%m")
 
-    if not os.path.exists(args.raw_materials_dir):
-        print(
-            f"Error: Raw materials directory '{args.raw_materials_dir}' does not exist."
-        )
-        sys.exit(1)
+    logger.info("Starting Paper Orchestra")
+    logger.info("Raw materials: %s", os.path.abspath(args.raw_materials_dir))
+    logger.info("LaTeX template: %s", os.path.abspath(args.latex_template_dir))
+    logger.info("Research cutoff: %s", args.research_cutoff)
+    logger.info(
+        "Models: writer=%s, reflection=%s, plotting=%s",
+        args.writer_model_name,
+        args.reflection_model_name,
+        args.plotting_model_name,
+    )
+    logger.info("Plotting enabled: %s", args.use_plotting)
+
+    required_inputs = [
+        os.path.join(args.raw_materials_dir, args.idea_filename),
+        os.path.join(args.raw_materials_dir, args.experimental_log_filename),
+        os.path.join(args.latex_template_dir, "guidelines.md"),
+        os.path.join(args.latex_template_dir, "template.tex"),
+    ]
+    missing_inputs = [path for path in required_inputs if not os.path.isfile(path)]
+    if missing_inputs:
+        for path in missing_inputs:
+            logger.error("Required input file not found: %s", os.path.abspath(path))
+        return 1
 
     if args.output_dir:
         base_dir = args.output_dir
@@ -105,12 +137,14 @@ def main():
         base_dir = f"./paper_output_{timestamp}"
 
     os.makedirs(base_dir, exist_ok=True)
+    logger.info("Output directory: %s", os.path.abspath(base_dir))
 
     target_raw_materials = os.path.join(base_dir, "raw_materials")
     if os.path.abspath(target_raw_materials) != os.path.abspath(args.raw_materials_dir):
         if os.path.exists(target_raw_materials):
             shutil.rmtree(target_raw_materials)
         shutil.copytree(args.raw_materials_dir, target_raw_materials)
+        logger.info("Copied raw materials to %s", os.path.abspath(target_raw_materials))
 
     if not args.use_plotting:
         has_figures = False
@@ -141,8 +175,8 @@ def main():
     if args.use_plotting:
         from methods.paper_writer_with_plotting import write_single_paper
 
-        print(f"🚀 Starting Paper Generation (WITH PLOTTING) in {base_dir}")
-        write_single_paper(
+        logger.info("Starting paper generation with generated figures")
+        succeeded = write_single_paper(
             base_dir=base_dir,
             latex_template_dir=args.latex_template_dir,
             idea_filename=args.idea_filename,
@@ -158,10 +192,11 @@ def main():
         from methods.paper_writer import write_single_paper
 
         provided_figures_dir = os.path.join(args.raw_materials_dir, "figures")
-        print(
-            f"🚀 Starting Paper Generation (WITHOUT PLOTTING), with figures stored in {provided_figures_dir}"
+        logger.info(
+            "Starting paper generation using provided figures from %s",
+            os.path.abspath(provided_figures_dir),
         )
-        write_single_paper(
+        succeeded = write_single_paper(
             base_dir=base_dir,
             latex_template_dir=args.latex_template_dir,
             idea_filename=args.idea_filename,
@@ -171,6 +206,16 @@ def main():
             research_cutoff=args.research_cutoff,
         )
 
+    if not succeeded:
+        logger.error("Paper generation failed. See preceding stage logs for details.")
+        return 1
+
+    logger.info(
+        "Paper generation succeeded. Final PDF: %s",
+        os.path.abspath(os.path.join(base_dir, "final_paper.pdf")),
+    )
+    return 0
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

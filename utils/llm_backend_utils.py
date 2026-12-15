@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import json
+import base64
 from typing import Optional, Callable, Dict, Any
 
 from google.genai import types
@@ -36,15 +37,21 @@ def identity_parse(response: str):
     return response
 
 
+def _uses_openai_backend(model_name: str) -> bool:
+    model_name = model_name.strip().lower()
+    gemini_model_prefixes = (
+        "gemini-",
+        "models/gemini-",
+        "publishers/google/models/gemini-",
+    )
+    return not model_name.startswith(gemini_model_prefixes)
+
+
 def get_llm_parser(model_name: str, return_json: bool = True) -> Callable:
     if not return_json:
         return identity_parse
 
-    if (
-        "gpt" in model_name.lower()
-        or "o1" in model_name.lower()
-        or "o3" in model_name.lower()
-    ):
+    if _uses_openai_backend(model_name):
         return parse_openai_json_results
     else:
         return parse_gemini_json_results
@@ -59,7 +66,7 @@ def call_llm_with_text_prompt(
     result_parsing_func: Optional[Callable] = None,
 ) -> Dict[str, Any]:
     """
-    Unified function to call either Gemini or OpenAI models based on the model_name.
+    Route Gemini model IDs to Gemini; route other IDs through the OpenAI-compatible API.
     """
     parser = (
         result_parsing_func
@@ -70,11 +77,7 @@ def call_llm_with_text_prompt(
     if generation_configs is None:
         generation_configs = {}
 
-    if (
-        "gpt" in model_name.lower()
-        or "o1" in model_name.lower()
-        or "o3" in model_name.lower()
-    ):
+    if _uses_openai_backend(model_name):
         system_prompt = None
         configs_for_openai = dict(generation_configs) if generation_configs else {}
         if "system_instruction" in configs_for_openai:
@@ -112,7 +115,7 @@ def call_llm_with_images(
     result_parsing_func: Optional[Callable] = None,
 ) -> Dict[str, Any]:
     """
-    Unified function to call either Gemini or OpenAI models with images based on the model_name.
+    Route Gemini model IDs to Gemini; route other IDs through the OpenAI-compatible API.
     """
     parser = (
         result_parsing_func
@@ -123,11 +126,7 @@ def call_llm_with_images(
     if generation_configs is None:
         generation_configs = {}
 
-    if (
-        "gpt" in model_name.lower()
-        or "o1" in model_name.lower()
-        or "o3" in model_name.lower()
-    ):
+    if _uses_openai_backend(model_name):
         system_prompt = None
         # Copy to avoid side-effects on caller's dictionary
         configs_for_openai = dict(generation_configs) if generation_configs else {}
@@ -161,6 +160,57 @@ def call_llm_with_images(
         return response_dict
 
 
+def call_llm_with_image_data(
+    prompt: str,
+    image_base64: str,
+    model_name: str,
+    generation_configs: Optional[Dict[str, Any]] = None,
+    check_parsed_response_not_none: bool = True,
+    return_json: bool = True,
+    result_parsing_func: Optional[Callable] = None,
+) -> Dict[str, Any]:
+    """Call a vision model with an image already encoded as base64."""
+    parser = (
+        result_parsing_func
+        if result_parsing_func is not None
+        else get_llm_parser(model_name, return_json)
+    )
+    configs = dict(generation_configs or {})
+
+    if _uses_openai_backend(model_name):
+        system_prompt = configs.pop("system_instruction", None)
+        configs.pop("temperature", None)
+        content = [
+            {"type": "text", "text": prompt},
+            {
+                "type": "image_url",
+                "image_url": {"url": f"data:image/jpeg;base64,{image_base64}"},
+            },
+        ]
+        return call_openai_models_with_content(
+            content=content,
+            model_name=model_name,
+            generation_configs=configs,
+            result_parsing_func=parser,
+            check_parsed_response_not_none=check_parsed_response_not_none,
+            system_prompt=system_prompt,
+        )
+
+    contents = [
+        types.Part.from_text(text=prompt),
+        types.Part.from_bytes(
+            data=base64.b64decode(image_base64), mime_type="image/jpeg"
+        ),
+    ]
+    return call_gemini_with_contents(
+        contents=contents,
+        model_name=model_name,
+        generation_configs=configs,
+        result_parsing_func=parser,
+        check_parsed_response_not_none=check_parsed_response_not_none,
+    )
+
+
 def call_llm_with_pdf(
     pdf_path: str,
     prompt: str,
@@ -181,11 +231,7 @@ def call_llm_with_pdf(
         else get_llm_parser(model_name, return_json)
     )
 
-    if (
-        "gpt" in model_name.lower()
-        or "o1" in model_name.lower()
-        or "o3" in model_name.lower()
-    ):
+    if _uses_openai_backend(model_name):
         paper_text = load_paper(pdf_path, min_size=100)
         full_prompt = f"Paper Content:\n{paper_text}\n\nTask:\n{prompt}"
 

@@ -38,7 +38,6 @@ load_dotenv(dot_file)
 DATASET_DIR = os.path.join(os.path.dirname(__file__), "../datasets")
 
 S2_API_KEY = os.getenv("SEMANTIC_SCHOLAR_API_KEY")
-print(f"Loaded S2 API Key for this project: {S2_API_KEY}")
 
 PRIORITY_PROMPT = """You are an expert academic reviewer. Read the following paper text and analyze its references.
 Your goal is to categorize the provided references into two priorities:
@@ -76,7 +75,7 @@ class ReferenceF1V1Evaluator:
         self,
         api_key: str = S2_API_KEY,
         log_folder: str = None,
-        model_name: str = "gemini-3.1-pro-preview",
+        model_name: str = "gpt-6.2-astra",
     ):
         # Semantic Scholar API endpoint
         self.S2_SEARCH_URL = "https://api.semanticscholar.org/graph/v1/paper/search"
@@ -366,7 +365,7 @@ def get_citation_f1_metrics(
     generated_pdf: str,
     log_folder=None,
     gt_cache_path: str = None,
-    model_name: str = "gemini-3.1-pro-preview",
+    model_name: str = "gpt-6.2-astra",
 ):
     """
     Computes priority-based citation F1. Caches Ground Truth processing to avoid redundant LLM/API calls.
@@ -446,7 +445,7 @@ def generate_gt_citations_batch(
     progress_json_path: str = None,
     max_workers: int = 5,
     evaluator_log_folder: str = None,
-    model_name: str = "gemini-3.1-pro-preview",
+    model_name: str = "gpt-6.2-astra",
 ):
     """
     Given a folder of papers (e.g., cvpr2025), iterates through its subfolders.
@@ -663,7 +662,7 @@ def review_citation_f1_batch(
     output_folder: str = None,
     gen_paper_rel_path: str = "latex_writeup/final_paper.pdf",
     max_workers: int = 5,
-    model_name: str = "gemini-3.1-pro-preview",
+    model_name: str = "gpt-6.2-astra",
 ):
     all_results = {}
     all_results_dump_path = os.path.join(
